@@ -121,5 +121,18 @@ unless capture_target
   build_file.settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
 end
 
+embed_phases = runner_target.copy_files_build_phases.select do |p|
+  ['Embed Foundation Extensions', 'Embed ExtensionKit Extensions'].include?(p.name)
+end
+if embed_phases.any?
+  embed_phases.each { |phase| runner_target.build_phases.delete(phase) }
+  thin_index = runner_target.build_phases.index { |p| p.respond_to?(:name) && p.name == 'Thin Binary' }
+  if thin_index
+    embed_phases.reverse.each { |phase| runner_target.build_phases.insert(thin_index, phase) }
+  else
+    embed_phases.each { |phase| runner_target.build_phases << phase }
+  end
+end
+
 project.save
 puts 'Configured SilentCamControlWidget and SilentCamCaptureExtension targets successfully.'
