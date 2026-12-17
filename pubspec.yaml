@@ -41,6 +41,9 @@ dependencies:
   path_provider: ^2.1.6
   video_player: ^2.14.1
 
+dependency_overrides:
+  video_player_avfoundation: 2.12.1
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
