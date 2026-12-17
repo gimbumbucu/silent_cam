@@ -6,11 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
-import '../models/captured_media.dart';
 import '../services/frame_processor.dart';
-import '../services/media_storage_service.dart';
-import 'gallery_screen.dart';
 
 enum _CaptureMode {
   photo,
@@ -34,8 +32,6 @@ class _CameraScreenState extends State<CameraScreen>
     with WidgetsBindingObserver {
   static const List<int> _timerOptions = <int>[0, 3, 5, 10];
 
-  final MediaStorageService _storageService = MediaStorageService();
-
   List<CameraDescription> _cameras = const <CameraDescription>[];
   CameraController? _controller;
   int _selectedCameraIndex = 0;
@@ -43,14 +39,14 @@ class _CameraScreenState extends State<CameraScreen>
   _CameraFlashOption _flashOption = _CameraFlashOption.off;
   int _timerSeconds = 0;
   int _countdownRemaining = 0;
-  CapturedMedia? _latestMedia;
+  Uint8List? _lastThumbnailBytes;
+  bool _lastCapturedIsVideo = false;
 
   bool _isInitializing = true;
   bool _isSwitching = false;
   bool _isCapturing = false;
   bool _isRecordingVideo = false;
   bool _isVideoBusy = false;
-  bool _isGalleryOpen = false;
   bool _captureRequested = false;
   bool _showFlash = false;
   bool _showFrontLight = false;
@@ -77,7 +73,7 @@ class _CameraScreenState extends State<CameraScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _refreshLatestMedia();
+    unawaited(_cleanupLegacyLocalCopies());
     _initializeCameras();
   }
 
@@ -98,9 +94,6 @@ class _CameraScreenState extends State<CameraScreen>
         state == AppLifecycleState.paused) {
       _handleAppPaused();
     } else if (state == AppLifecycleState.resumed) {
-      if (_isGalleryOpen) {
-        return;
-      }
       if (_cameras.isNotEmpty) {
         _setupCameraController(_cameras[_selectedCameraIndex]);
       } else {
@@ -109,24 +102,24 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
+  Future<void> _cleanupLegacyLocalCopies() async {
+    try {
+      final Directory appDir = await getApplicationDocumentsDirectory();
+      final Directory legacyDir = Directory(
+        '${appDir.path}${Platform.pathSeparator}silent_cam_captures',
+      );
+      if (await legacyDir.exists()) {
+        await legacyDir.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
   Future<void> _handleAppPaused() async {
     _cancelCountdown();
     if (_isRecordingVideo) {
       await _stopVideoRecording(restartStream: false);
     }
     await _disposeController();
-  }
-
-  Future<void> _refreshLatestMedia() async {
-    try {
-      final List<CapturedMedia> items = await _storageService.loadAll();
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _latestMedia = items.isNotEmpty ? items.first : null;
-      });
-    } catch (_) {}
   }
 
   Future<void> _initializeCameras() async {
@@ -390,21 +383,18 @@ class _CameraScreenState extends State<CameraScreen>
         processCapturedFrame,
         captureData,
       );
-      final CapturedMedia savedMedia = await _storageService.savePhoto(
-        jpegBytes,
-      );
       final String fileName =
           'silent_cam_${DateTime.now().millisecondsSinceEpoch}';
       await Gal.putImageBytes(jpegBytes, name: fileName);
       if (mounted) {
         setState(() {
-          _latestMedia = savedMedia;
+          _lastThumbnailBytes = jpegBytes;
+          _lastCapturedIsVideo = false;
         });
         _triggerFlashEffect();
       }
     } on GalException catch (e) {
       _showStatusSnackBar(e.type.message);
-      await _refreshLatestMedia();
     } catch (_) {
       _showStatusSnackBar('사진을 저장하는 중 오류가 발생했습니다.');
     } finally {
@@ -677,22 +667,13 @@ class _CameraScreenState extends State<CameraScreen>
         await _applyPersistentFlashState(controller);
       }
 
+      await Gal.putVideo(recordedFile.path);
+
       Uint8List? thumbnailBytes;
       if (thumbFrame != null) {
         try {
           thumbnailBytes = await compute(processCapturedFrame, thumbFrame);
         } catch (_) {}
-      }
-
-      final CapturedMedia savedMedia = await _storageService.saveVideo(
-        recordedFile.path,
-        thumbnailBytes: thumbnailBytes,
-      );
-
-      try {
-        await Gal.putVideo(savedMedia.filePath);
-      } on GalException catch (e) {
-        _showStatusSnackBar(e.type.message);
       }
 
       try {
@@ -704,11 +685,22 @@ class _CameraScreenState extends State<CameraScreen>
 
       if (mounted) {
         setState(() {
-          _latestMedia = savedMedia;
+          if (thumbnailBytes != null) {
+            _lastThumbnailBytes = thumbnailBytes;
+          }
+          _lastCapturedIsVideo = true;
           _isRecordingVideo = false;
           _recordingSeconds = 0;
         });
         _triggerFlashEffect();
+      }
+    } on GalException catch (e) {
+      if (mounted) {
+        setState(() {
+          _isRecordingVideo = false;
+          _recordingSeconds = 0;
+        });
+        _showStatusSnackBar(e.type.message);
       }
     } on CameraException catch (e) {
       if (mounted) {
@@ -766,7 +758,7 @@ class _CameraScreenState extends State<CameraScreen>
     await _setupCameraController(_cameras[_selectedCameraIndex]);
   }
 
-  Future<void> _onGalleryPressed() async {
+  Future<void> _onOpenPhotosPressed() async {
     if (_isRecordingVideo ||
         _isVideoBusy ||
         _isSwitching ||
@@ -775,41 +767,10 @@ class _CameraScreenState extends State<CameraScreen>
       return;
     }
 
-    _isGalleryOpen = true;
-    final CameraController? controller = _controller;
-    if (controller != null) {
-      await _setHardwareFlashMode(controller, FlashMode.off);
-      if (controller.value.isStreamingImages) {
-        try {
-          await controller.stopImageStream();
-        } catch (_) {}
-      }
-    }
-
-    if (!mounted) {
-      _isGalleryOpen = false;
-      return;
-    }
-
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (BuildContext context) => GalleryScreen(
-          storageService: _storageService,
-        ),
-      ),
-    );
-
-    _isGalleryOpen = false;
-    await _refreshLatestMedia();
-
-    if (!mounted) {
-      return;
-    }
-    if (_controller != null && _controller!.value.isInitialized) {
-      await _applyPersistentFlashState(_controller!);
-      await _ensureImageStreamRunning(_controller!);
-    } else if (_cameras.isNotEmpty) {
-      await _setupCameraController(_cameras[_selectedCameraIndex]);
+    try {
+      await Gal.open();
+    } catch (_) {
+      _showStatusSnackBar('사진 앱을 열 수 없습니다.');
     }
   }
 
@@ -1162,18 +1123,17 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildGalleryThumbnailButton() {
+  Widget _buildPhotosAppButton() {
     final bool canOpen =
         !_isRecordingVideo &&
         !_isVideoBusy &&
         !_isSwitching &&
         !_isCapturing &&
         !_isCountingDown;
-    final CapturedMedia? latest = _latestMedia;
-    final String? previewPath = latest?.previewImagePath;
+    final Uint8List? thumb = _lastThumbnailBytes;
 
     return GestureDetector(
-      onTap: canOpen ? _onGalleryPressed : null,
+      onTap: canOpen ? _onOpenPhotosPressed : null,
       child: Opacity(
         opacity: canOpen ? 1.0 : 0.45,
         child: Container(
@@ -1188,7 +1148,7 @@ class _CameraScreenState extends State<CameraScreen>
             ),
           ),
           clipBehavior: Clip.antiAlias,
-          child: latest == null
+          child: thumb == null
               ? const Icon(
                   Icons.photo_library_outlined,
                   color: Colors.white,
@@ -1197,31 +1157,12 @@ class _CameraScreenState extends State<CameraScreen>
               : Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
-                    if (previewPath != null)
-                      Image.file(
-                        File(previewPath),
-                        fit: BoxFit.cover,
-                        cacheWidth: 160,
-                        errorBuilder:
-                            (
-                              BuildContext context,
-                              Object error,
-                              StackTrace? stackTrace,
-                            ) {
-                              return const Icon(
-                                Icons.photo_library_outlined,
-                                color: Colors.white,
-                                size: 24,
-                              );
-                            },
-                      )
-                    else
-                      const Icon(
-                        Icons.videocam_rounded,
-                        color: Colors.white,
-                        size: 24,
-                      ),
-                    if (latest.isVideo)
+                    Image.memory(
+                      thumb,
+                      fit: BoxFit.cover,
+                      cacheWidth: 160,
+                    ),
+                    if (_lastCapturedIsVideo)
                       const Align(
                         alignment: Alignment.bottomRight,
                         child: Padding(
@@ -1320,7 +1261,7 @@ class _CameraScreenState extends State<CameraScreen>
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
-                _buildGalleryThumbnailButton(),
+                _buildPhotosAppButton(),
                 _buildShutterButton(),
                 SizedBox(
                   width: 52,
