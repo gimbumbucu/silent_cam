@@ -137,13 +137,9 @@ final class SilentLockedCameraController: NSObject, ObservableObject,
     }
 
     let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
     guard
-      let jpegData = ciContext.jpegRepresentation(
-        of: ciImage,
-        colorSpace: colorSpace,
-        options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92]
-      )
+      let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+      let jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.92)
     else {
       DispatchQueue.main.async {
         self.isCapturing = false

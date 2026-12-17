@@ -10,8 +10,8 @@ struct SilentCamAppContext: Codable, Sendable {
 struct SilentCamCaptureIntent: CameraCaptureIntent {
   typealias AppContext = SilentCamAppContext
 
-  static let title: LocalizedStringResource = "Silent Cam"
-  static let description = IntentDescription("무음 카메라로 바로 촬영합니다.")
+  static var title: LocalizedStringResource = "Silent Cam"
+  static var description = IntentDescription("무음 카메라로 바로 촬영합니다.")
 
   @MainActor
   func perform() async throws -> some IntentResult {
