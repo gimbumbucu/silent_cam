@@ -17,6 +17,12 @@ enum _CaptureMode {
   video,
 }
 
+enum _CameraFlashOption {
+  off,
+  on,
+  torch,
+}
+
 class CameraScreen extends StatefulWidget {
   const CameraScreen({super.key});
 
@@ -26,12 +32,17 @@ class CameraScreen extends StatefulWidget {
 
 class _CameraScreenState extends State<CameraScreen>
     with WidgetsBindingObserver {
+  static const List<int> _timerOptions = <int>[0, 3, 5, 10];
+
   final MediaStorageService _storageService = MediaStorageService();
 
   List<CameraDescription> _cameras = const <CameraDescription>[];
   CameraController? _controller;
   int _selectedCameraIndex = 0;
   _CaptureMode _captureMode = _CaptureMode.photo;
+  _CameraFlashOption _flashOption = _CameraFlashOption.off;
+  int _timerSeconds = 0;
+  int _countdownRemaining = 0;
   CapturedMedia? _latestMedia;
 
   bool _isInitializing = true;
@@ -42,13 +53,25 @@ class _CameraScreenState extends State<CameraScreen>
   bool _isGalleryOpen = false;
   bool _captureRequested = false;
   bool _showFlash = false;
+  bool _showFrontLight = false;
   int _recordingSeconds = 0;
   String? _errorMessage;
 
   Timer? _flashTimer;
   Timer? _recordingTimer;
+  Timer? _countdownTimer;
   Completer<FrameCaptureData?>? _frameCompleter;
   FrameCaptureData? _pendingVideoThumbnailFrame;
+
+  bool get _isCountingDown => _countdownRemaining > 0;
+
+  bool get _isFrontCamera {
+    final CameraController? controller = _controller;
+    if (controller == null) {
+      return false;
+    }
+    return controller.description.lensDirection == CameraLensDirection.front;
+  }
 
   @override
   void initState() {
@@ -63,6 +86,7 @@ class _CameraScreenState extends State<CameraScreen>
     WidgetsBinding.instance.removeObserver(this);
     _flashTimer?.cancel();
     _recordingTimer?.cancel();
+    _countdownTimer?.cancel();
     _completePendingFrame(null);
     _disposeController();
     super.dispose();
@@ -86,6 +110,7 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   Future<void> _handleAppPaused() async {
+    _cancelCountdown();
     if (_isRecordingVideo) {
       await _stopVideoRecording(restartStream: false);
     }
@@ -179,6 +204,41 @@ class _CameraScreenState extends State<CameraScreen>
     return result;
   }
 
+  Future<void> _setHardwareFlashMode(
+    CameraController controller,
+    FlashMode mode,
+  ) async {
+    if (controller.description.lensDirection == CameraLensDirection.front) {
+      return;
+    }
+    try {
+      await controller.setFlashMode(mode);
+    } catch (_) {}
+  }
+
+  Future<void> _applyPersistentFlashState(CameraController controller) async {
+    if (controller.description.lensDirection == CameraLensDirection.front) {
+      if (mounted) {
+        setState(() {
+          _showFrontLight = _flashOption == _CameraFlashOption.torch;
+        });
+      }
+      return;
+    }
+
+    if (mounted && _showFrontLight) {
+      setState(() {
+        _showFrontLight = false;
+      });
+    }
+
+    if (_flashOption == _CameraFlashOption.torch) {
+      await _setHardwareFlashMode(controller, FlashMode.torch);
+    } else {
+      await _setHardwareFlashMode(controller, FlashMode.off);
+    }
+  }
+
   Future<void> _disposeController() async {
     final CameraController? controller = _controller;
     _controller = null;
@@ -188,6 +248,8 @@ class _CameraScreenState extends State<CameraScreen>
     if (controller == null) {
       return;
     }
+
+    await _setHardwareFlashMode(controller, FlashMode.off);
 
     try {
       if (controller.value.isStreamingImages) {
@@ -213,8 +275,10 @@ class _CameraScreenState extends State<CameraScreen>
     try {
       await controller.initialize();
       await controller.startImageStream(_onCameraImage);
+      await _applyPersistentFlashState(controller);
 
       if (!mounted) {
+        await _setHardwareFlashMode(controller, FlashMode.off);
         await controller.stopImageStream();
         await controller.dispose();
         return;
@@ -352,15 +416,109 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  void _onShutterPressed() {
-    if (_captureMode == _CaptureMode.photo) {
-      _onCapturePhotoPressed();
-    } else {
-      _onToggleVideoRecording();
+  void _onCycleFlashPressed() {
+    if (_isSwitching || _isCapturing || _isVideoBusy || _isCountingDown) {
+      return;
+    }
+
+    final List<_CameraFlashOption> values = _CameraFlashOption.values;
+    final int nextIndex = (values.indexOf(_flashOption) + 1) % values.length;
+    final _CameraFlashOption nextOption = values[nextIndex];
+
+    setState(() {
+      _flashOption = nextOption;
+    });
+
+    final CameraController? controller = _controller;
+    if (controller != null && controller.value.isInitialized) {
+      if (_isRecordingVideo && nextOption == _CameraFlashOption.on) {
+        unawaited(_setHardwareFlashMode(controller, FlashMode.torch));
+      } else {
+        unawaited(_applyPersistentFlashState(controller));
+      }
     }
   }
 
-  void _onCapturePhotoPressed() {
+  void _onCycleTimerPressed() {
+    if (_isRecordingVideo ||
+        _isVideoBusy ||
+        _isSwitching ||
+        _isCapturing ||
+        _isCountingDown) {
+      return;
+    }
+
+    final int currentIndex = _timerOptions.indexOf(_timerSeconds);
+    final int nextIndex = (currentIndex + 1) % _timerOptions.length;
+    setState(() {
+      _timerSeconds = _timerOptions[nextIndex];
+    });
+  }
+
+  void _cancelCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    if (mounted && _countdownRemaining > 0) {
+      setState(() {
+        _countdownRemaining = 0;
+      });
+    }
+  }
+
+  void _startCountdown() {
+    _countdownTimer?.cancel();
+    setState(() {
+      _countdownRemaining = _timerSeconds;
+    });
+
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (Timer timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_countdownRemaining <= 1) {
+        timer.cancel();
+        _countdownTimer = null;
+        setState(() {
+          _countdownRemaining = 0;
+        });
+        if (_captureMode == _CaptureMode.photo) {
+          unawaited(_executePhotoCapture());
+        } else {
+          unawaited(_startVideoRecording());
+        }
+      } else {
+        setState(() {
+          _countdownRemaining -= 1;
+        });
+      }
+    });
+  }
+
+  void _onShutterPressed() {
+    if (_isCountingDown) {
+      _cancelCountdown();
+      return;
+    }
+
+    if (_captureMode == _CaptureMode.photo) {
+      if (_timerSeconds > 0) {
+        _startCountdown();
+      } else {
+        unawaited(_executePhotoCapture());
+      }
+    } else {
+      if (_isRecordingVideo) {
+        unawaited(_stopVideoRecording(restartStream: true));
+      } else if (_timerSeconds > 0) {
+        _startCountdown();
+      } else {
+        unawaited(_startVideoRecording());
+      }
+    }
+  }
+
+  Future<void> _executePhotoCapture() async {
     final CameraController? controller = _controller;
     if (_isCapturing ||
         _isSwitching ||
@@ -375,24 +533,51 @@ class _CameraScreenState extends State<CameraScreen>
     setState(() {
       _isCapturing = true;
     });
-    _captureRequested = true;
-  }
 
-  Future<void> _onToggleVideoRecording() async {
-    if (_isVideoBusy || _isSwitching || _isCapturing) {
+    final bool needsPulseFlash = _flashOption == _CameraFlashOption.on;
+    final bool isFront = _isFrontCamera;
+
+    if (needsPulseFlash) {
+      if (isFront) {
+        if (mounted) {
+          setState(() {
+            _showFrontLight = true;
+          });
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 280));
+      } else {
+        await _setHardwareFlashMode(controller, FlashMode.torch);
+        await Future<void>.delayed(const Duration(milliseconds: 280));
+      }
+
+      final FrameCaptureData? frame = await _grabSingleStreamFrame();
+
+      if (isFront) {
+        if (mounted) {
+          setState(() {
+            _showFrontLight = false;
+          });
+        }
+      } else {
+        await _setHardwareFlashMode(controller, FlashMode.off);
+      }
+
+      if (frame != null) {
+        await _saveCapturedFrame(frame);
+      } else if (mounted) {
+        setState(() {
+          _isCapturing = false;
+        });
+      }
       return;
     }
 
-    if (_isRecordingVideo) {
-      await _stopVideoRecording(restartStream: true);
-    } else {
-      await _startVideoRecording();
-    }
+    _captureRequested = true;
   }
 
   Future<void> _startVideoRecording() async {
     final CameraController? controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    if (controller == null || !controller.value.isInitialized || _isVideoBusy) {
       return;
     }
 
@@ -401,6 +586,17 @@ class _CameraScreenState extends State<CameraScreen>
     });
 
     try {
+      if (_flashOption == _CameraFlashOption.on && !_isFrontCamera) {
+        await _setHardwareFlashMode(controller, FlashMode.torch);
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      } else if (_flashOption == _CameraFlashOption.on && _isFrontCamera) {
+        if (mounted) {
+          setState(() {
+            _showFrontLight = true;
+          });
+        }
+      }
+
       _pendingVideoThumbnailFrame = await _grabSingleStreamFrame();
       if (controller.value.isStreamingImages) {
         await controller.stopImageStream();
@@ -426,6 +622,7 @@ class _CameraScreenState extends State<CameraScreen>
       });
     } on CameraException catch (e) {
       _pendingVideoThumbnailFrame = null;
+      await _applyPersistentFlashState(controller);
       await _ensureImageStreamRunning(controller);
       if (mounted) {
         setState(() {
@@ -436,6 +633,7 @@ class _CameraScreenState extends State<CameraScreen>
       }
     } catch (_) {
       _pendingVideoThumbnailFrame = null;
+      await _applyPersistentFlashState(controller);
       await _ensureImageStreamRunning(controller);
       if (mounted) {
         setState(() {
@@ -474,6 +672,10 @@ class _CameraScreenState extends State<CameraScreen>
 
     try {
       final XFile recordedFile = await controller.stopVideoRecording();
+
+      if (_flashOption == _CameraFlashOption.on) {
+        await _applyPersistentFlashState(controller);
+      }
 
       Uint8List? thumbnailBytes;
       if (thumbFrame != null) {
@@ -551,7 +753,8 @@ class _CameraScreenState extends State<CameraScreen>
         _isSwitching ||
         _isCapturing ||
         _isRecordingVideo ||
-        _isVideoBusy) {
+        _isVideoBusy ||
+        _isCountingDown) {
       return;
     }
 
@@ -564,16 +767,23 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   Future<void> _onGalleryPressed() async {
-    if (_isRecordingVideo || _isVideoBusy || _isSwitching || _isCapturing) {
+    if (_isRecordingVideo ||
+        _isVideoBusy ||
+        _isSwitching ||
+        _isCapturing ||
+        _isCountingDown) {
       return;
     }
 
     _isGalleryOpen = true;
     final CameraController? controller = _controller;
-    if (controller != null && controller.value.isStreamingImages) {
-      try {
-        await controller.stopImageStream();
-      } catch (_) {}
+    if (controller != null) {
+      await _setHardwareFlashMode(controller, FlashMode.off);
+      if (controller.value.isStreamingImages) {
+        try {
+          await controller.stopImageStream();
+        } catch (_) {}
+      }
     }
 
     if (!mounted) {
@@ -596,6 +806,7 @@ class _CameraScreenState extends State<CameraScreen>
       return;
     }
     if (_controller != null && _controller!.value.isInitialized) {
+      await _applyPersistentFlashState(_controller!);
       await _ensureImageStreamRunning(_controller!);
     } else if (_cameras.isNotEmpty) {
       await _setupCameraController(_cameras[_selectedCameraIndex]);
@@ -637,6 +848,28 @@ class _CameraScreenState extends State<CameraScreen>
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 
+  IconData _flashIcon() {
+    switch (_flashOption) {
+      case _CameraFlashOption.off:
+        return Icons.flash_off_rounded;
+      case _CameraFlashOption.on:
+        return Icons.flash_on_rounded;
+      case _CameraFlashOption.torch:
+        return Icons.flashlight_on_rounded;
+    }
+  }
+
+  String _flashLabel() {
+    switch (_flashOption) {
+      case _CameraFlashOption.off:
+        return '끔';
+      case _CameraFlashOption.on:
+        return '플래시';
+      case _CameraFlashOption.torch:
+        return '조명';
+    }
+  }
+
   Widget _buildCameraPreview() {
     final CameraController? controller = _controller;
     if (controller == null || !controller.value.isInitialized) {
@@ -672,46 +905,149 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildRecordingIndicator() {
-    if (!_isRecordingVideo) {
-      return const SizedBox.shrink();
-    }
+  Widget _buildTopControls() {
+    final bool flashActive = _flashOption != _CameraFlashOption.off;
+    final bool timerActive = _timerSeconds > 0;
+    final bool canToggleFlash =
+        !_isSwitching && !_isCapturing && !_isVideoBusy && !_isCountingDown;
+    final bool canToggleTimer =
+        !_isRecordingVideo &&
+        !_isVideoBusy &&
+        !_isSwitching &&
+        !_isCapturing &&
+        !_isCountingDown;
 
     return SafeArea(
       bottom: false,
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: Container(
-          margin: const EdgeInsets.only(top: 14),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          decoration: BoxDecoration(
-            color: Colors.black54,
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            _buildTopPillButton(
+              icon: _flashIcon(),
+              label: _flashLabel(),
+              active: flashActive,
+              enabled: canToggleFlash,
+              onTap: _onCycleFlashPressed,
+            ),
+            if (_isRecordingVideo)
               Container(
-                width: 8,
-                height: 8,
-                decoration: const BoxDecoration(
-                  color: Colors.redAccent,
-                  shape: BoxShape.circle,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 6,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                _formatRecordingDuration(_recordingSeconds),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: <FontFeature>[
-                    FontFeature.tabularFigures(),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: const BoxDecoration(
+                        color: Colors.redAccent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      _formatRecordingDuration(_recordingSeconds),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
+              )
+            else
+              const SizedBox.shrink(),
+            _buildTopPillButton(
+              icon: timerActive
+                  ? Icons.timer_rounded
+                  : Icons.timer_off_outlined,
+              label: timerActive ? '$_timerSeconds초' : '타이머',
+              active: timerActive,
+              enabled: canToggleTimer,
+              onTap: _onCycleTimerPressed,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopPillButton({
+    required IconData icon,
+    required String label,
+    required bool active,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    final Color foreground = active
+        ? const Color(0xFFFFD60A)
+        : (enabled ? Colors.white : Colors.white38);
+
+    return GestureDetector(
+      onTap: enabled ? onTap : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: Colors.black45,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, color: foreground, size: 18),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                color: foreground,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
               ),
-            ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCountdownOverlay() {
+    if (!_isCountingDown) {
+      return const SizedBox.shrink();
+    }
+
+    return IgnorePointer(
+      child: Center(
+        child: Container(
+          width: 120,
+          height: 120,
+          decoration: const BoxDecoration(
+            color: Colors.black45,
+            shape: BoxShape.circle,
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            '$_countdownRemaining',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 64,
+              fontWeight: FontWeight.bold,
+              fontFeatures: <FontFeature>[
+                FontFeature.tabularFigures(),
+              ],
+            ),
           ),
         ),
       ),
@@ -759,7 +1095,11 @@ class _CameraScreenState extends State<CameraScreen>
 
   Widget _buildModeSelector() {
     final bool canChangeMode =
-        !_isRecordingVideo && !_isVideoBusy && !_isCapturing && !_isSwitching;
+        !_isRecordingVideo &&
+        !_isVideoBusy &&
+        !_isCapturing &&
+        !_isSwitching &&
+        !_isCountingDown;
 
     return Container(
       padding: const EdgeInsets.all(4),
@@ -824,7 +1164,11 @@ class _CameraScreenState extends State<CameraScreen>
 
   Widget _buildGalleryThumbnailButton() {
     final bool canOpen =
-        !_isRecordingVideo && !_isVideoBusy && !_isSwitching && !_isCapturing;
+        !_isRecordingVideo &&
+        !_isVideoBusy &&
+        !_isSwitching &&
+        !_isCapturing &&
+        !_isCountingDown;
     final CapturedMedia? latest = _latestMedia;
     final String? previewPath = latest?.previewImagePath;
 
@@ -899,19 +1243,24 @@ class _CameraScreenState extends State<CameraScreen>
   Widget _buildShutterButton() {
     final bool isVideoMode = _captureMode == _CaptureMode.video;
     final bool canInteract =
-        _controller != null &&
-        _controller!.value.isInitialized &&
-        !_isSwitching &&
-        !_isCapturing &&
-        !_isVideoBusy;
+        _isCountingDown ||
+        (_controller != null &&
+            _controller!.value.isInitialized &&
+            !_isSwitching &&
+            !_isCapturing &&
+            !_isVideoBusy);
 
-    final double innerSize = isVideoMode
+    final double innerSize = _isCountingDown
+        ? 62
+        : isVideoMode
         ? (_isRecordingVideo ? 32 : 62)
         : (_isCapturing ? 52 : 62);
     final BorderRadius innerRadius = BorderRadius.circular(
-      isVideoMode && _isRecordingVideo ? 8 : 31,
+      !_isCountingDown && isVideoMode && _isRecordingVideo ? 8 : 31,
     );
-    final Color innerColor = isVideoMode
+    final Color innerColor = _isCountingDown
+        ? Colors.black54
+        : isVideoMode
         ? Colors.redAccent
         : (_isCapturing ? Colors.white70 : Colors.white);
 
@@ -936,6 +1285,14 @@ class _CameraScreenState extends State<CameraScreen>
             color: innerColor,
             borderRadius: innerRadius,
           ),
+          alignment: Alignment.center,
+          child: _isCountingDown
+              ? const Icon(
+                  Icons.close_rounded,
+                  color: Colors.white,
+                  size: 32,
+                )
+              : null,
         ),
       ),
     );
@@ -947,7 +1304,8 @@ class _CameraScreenState extends State<CameraScreen>
         !_isSwitching &&
         !_isCapturing &&
         !_isRecordingVideo &&
-        !_isVideoBusy;
+        !_isVideoBusy &&
+        !_isCountingDown;
 
     return SafeArea(
       top: false,
@@ -1006,8 +1364,17 @@ class _CameraScreenState extends State<CameraScreen>
               )
             else
               _buildCameraPreview(),
+            if (_showFrontLight)
+              const IgnorePointer(
+                child: ColoredBox(color: Color(0xCCFFFFFF)),
+              ),
             if (_errorMessage == null && !_isInitializing)
-              _buildRecordingIndicator(),
+              Align(
+                alignment: Alignment.topCenter,
+                child: _buildTopControls(),
+              ),
+            if (_errorMessage == null && !_isInitializing)
+              _buildCountdownOverlay(),
             if (_errorMessage == null && !_isInitializing)
               Align(
                 alignment: Alignment.bottomCenter,
