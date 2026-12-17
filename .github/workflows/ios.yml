@@ -6,6 +6,11 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: 'Force full IPA release build instead of OTA patch'
+        type: boolean
+        default: false
 
 jobs:
   build-ios:
@@ -20,6 +25,9 @@ jobs:
         with:
           channel: stable
 
+      - name: Set up Shorebird
+        uses: shorebirdtech/setup-shorebird@v1
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -29,22 +37,57 @@ jobs:
             ruby ios/add_camera_control_targets.rb
           elif [ -x /opt/homebrew/opt/ruby/bin/ruby ] && /opt/homebrew/opt/ruby/bin/ruby -e "require 'xcodeproj'" 2>/dev/null; then
             /opt/homebrew/opt/ruby/bin/ruby ios/add_camera_control_targets.rb
+          elif [ -x /usr/local/opt/ruby/bin/ruby ] && /usr/local/opt/ruby/bin/ruby -e "require 'xcodeproj'" 2>/dev/null; then
+            /usr/local/opt/ruby/bin/ruby ios/add_camera_control_targets.rb
           else
             gem install --user-install xcodeproj --no-document
             GEM_USER_DIR=$(ruby -e 'print Gem.user_dir')
             GEM_PATH="$GEM_USER_DIR" ruby ios/add_camera_control_targets.rb
           fi
 
-      - name: Build iOS release (no codesign)
-        run: flutter build ios --release --no-codesign
+      - name: Build Shorebird release/patch or fallback iOS IPA
+        id: build_step
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          FORCE_RELEASE: ${{ github.event.inputs.force_release || 'false' }}
+        run: |
+          APP_VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d '\r')
+          echo "Detected app version: $APP_VERSION"
+
+          if [ -z "$SHOREBIRD_TOKEN" ]; then
+            echo "SHOREBIRD_TOKEN is not set. Running standard Flutter iOS build."
+            flutter build ios --release --no-codesign
+            echo "has_ipa=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EXISTING_RELEASES=$(shorebird releases list --platform=ios || true)
+          echo "$EXISTING_RELEASES"
+
+          if [ "$FORCE_RELEASE" != "true" ] && echo "$EXISTING_RELEASES" | grep -Fq "$APP_VERSION"; then
+            echo "Shorebird iOS release $APP_VERSION already exists. Publishing OTA patch..."
+            shorebird patch ios --no-codesign --release-version="$APP_VERSION" --track=stable
+            echo "has_ipa=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Creating Shorebird iOS release $APP_VERSION..."
+            shorebird release ios --no-codesign
+            echo "has_ipa=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Package silent_cam.ipa
+        if: steps.build_step.outputs.has_ipa == 'true'
         run: |
+          rm -rf Payload silent_cam.ipa
           mkdir -p Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+          if [ -d "build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app" ]; then
+            cp -R build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app Payload/Runner.app
+          else
+            cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+          fi
           zip -r -y silent_cam.ipa Payload
 
       - name: Upload silent_cam.ipa artifact
+        if: steps.build_step.outputs.has_ipa == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: silent_cam-ipa
