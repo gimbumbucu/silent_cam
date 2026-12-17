@@ -38,6 +38,8 @@ dependencies:
   camera: ^0.12.2
   image: ^4.13.1
   gal: ^3.0.2
+  path_provider: ^2.1.6
+  video_player: ^2.14.1
 
 dev_dependencies:
   flutter_test:

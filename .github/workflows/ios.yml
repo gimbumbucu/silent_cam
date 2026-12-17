@@ -22,6 +22,18 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Configure iOS Camera Control extensions
+        run: |
+          if ruby -e "require 'xcodeproj'" 2>/dev/null; then
+            ruby ios/add_camera_control_targets.rb
+          elif [ -x /opt/homebrew/opt/ruby/bin/ruby ] && /opt/homebrew/opt/ruby/bin/ruby -e "require 'xcodeproj'" 2>/dev/null; then
+            /opt/homebrew/opt/ruby/bin/ruby ios/add_camera_control_targets.rb
+          else
+            gem install --user-install xcodeproj --no-document
+            GEM_USER_DIR=$(ruby -e 'print Gem.user_dir')
+            GEM_PATH="$GEM_USER_DIR" ruby ios/add_camera_control_targets.rb
+          fi
+
       - name: Build iOS release (no codesign)
         run: flutter build ios --release --no-codesign
 
