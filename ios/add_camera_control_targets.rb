@@ -45,7 +45,11 @@ unless widget_target
   widget_target.source_build_phase.add_file_reference(widget_swift)
 
   widget_target.build_configurations.each do |config|
+    config.build_settings['PRODUCT_NAME'] = 'SilentCamControlWidget'
+    config.build_settings['PRODUCT_MODULE_NAME'] = 'SilentCamControlWidget'
     config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = "#{runner_bundle_id}.ControlWidget"
+    config.build_settings['PRODUCT_BUNDLE_PACKAGE_TYPE'] = 'XPC!'
+    config.build_settings['SDKROOT'] = 'iphoneos'
     config.build_settings['INFOPLIST_FILE'] = 'SilentCamControlWidget/Info.plist'
     config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '18.0'
     config.build_settings['SWIFT_VERSION'] = '5.0'
@@ -86,7 +90,11 @@ unless capture_target
   capture_target.source_build_phase.add_file_reference(capture_swift)
 
   capture_target.build_configurations.each do |config|
+    config.build_settings['PRODUCT_NAME'] = 'SilentCamCaptureExtension'
+    config.build_settings['PRODUCT_MODULE_NAME'] = 'SilentCamCaptureExtension'
     config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = "#{runner_bundle_id}.CaptureExtension"
+    config.build_settings['PRODUCT_BUNDLE_PACKAGE_TYPE'] = 'XPC!'
+    config.build_settings['SDKROOT'] = 'iphoneos'
     config.build_settings['INFOPLIST_FILE'] = 'SilentCamCaptureExtension/Info.plist'
     config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '18.0'
     config.build_settings['SWIFT_VERSION'] = '5.0'
